@@ -632,7 +632,13 @@ function parseRecoveredText(job, raw) {
 
     if (!job.meta?.stream) {
         try {
-            text = extractMessageFromData(JSON.parse(raw), api) || '';
+            const parsed = JSON.parse(raw);
+            text = extractMessageFromData(parsed, api) || '';
+            const parts = parsed?.responseContent?.parts;
+            const reasoning = Array.isArray(parts)
+                ? parts.filter(p => p?.thought && typeof p.text === 'string').map(p => p.text).join('')
+                : (parsed?.choices?.[0]?.message?.reasoning_content ?? parsed?.choices?.[0]?.message?.reasoning ?? '');
+            return { text, reasoning: typeof reasoning === 'string' ? reasoning : '' };
         } catch {
             text = raw;
         }

@@ -20,6 +20,12 @@ function hasText(value) {
     return textOf(value).trim().length > 0;
 }
 
+function isEmptyReplyError(error) {
+    const message = typeof error === 'string' ? error : typeof error?.message === 'string' ? error.message : '';
+    // SillyTavern's non-streaming Gemini / Vertex AI handler wraps empty or filtered replies as HTTP 200 { error: { message } }.
+    return /API returned no candidate|Candidate text empty/i.test(message);
+}
+
 /**
  * Classifies a single parsed event or response body.
  * @param {any} data Parsed JSON
@@ -28,7 +34,7 @@ function hasText(value) {
  */
 function classify(data, reasoningCounts) {
     if (!data || typeof data !== 'object') return 'content';
-    if (data.error) return 'error';
+    if (data.error) return isEmptyReplyError(data.error) ? 'empty' : 'error';
 
     // OpenAI-compatible (chat and text completions)
     if (Array.isArray(data.choices)) {
@@ -37,6 +43,10 @@ function classify(data, reasoningCounts) {
             if (hasText(delta.content) || hasText(choice?.text)) return 'content';
             if (delta.tool_calls?.length || delta.function_call) return 'content';
             if (reasoningCounts && (hasText(delta.reasoning_content) || hasText(delta.reasoning))) return 'content';
+        }
+        for (const part of data.responseContent?.parts ?? []) {
+            if (part?.functionCall || part?.inlineData) return 'content';
+            if (hasText(part?.text) && (!part.thought || reasoningCounts)) return 'content';
         }
         return 'empty';
     }
