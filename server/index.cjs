@@ -37,6 +37,9 @@ const MAX_JOBS_PER_USER = 20;
 /** Upper bounds for client-provided retry settings. */
 const MAX_RETRIES = 10;
 const MAX_RETRY_DELAY_MS = 60 * 1000;
+const ALNUM = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz';
+const NONCE_SUFFIX_LEN = 8;
+const NONCE_TOTAL_LEN = 20;
 
 /** @type {Map<string, Job>} */
 const jobs = new Map();
@@ -49,6 +52,8 @@ let cleanupTimer = null;
  * @property {number} delayMs Delay before each retry
  * @property {boolean} retryOnError Also retry HTTP errors and connection failures
  * @property {boolean} reasoningCounts Reasoning without reply text counts as a non-empty response
+ * @property {boolean} bustCache Prepend a random comment on retries when no {{retry_nonce}} is present
+ * @property {string} noncePrefix Per-page prefix identifying {{retry_nonce}} tokens in the payload
  */
 
 class Job extends EventEmitter {
@@ -181,12 +186,92 @@ function isLoopback(address) {
  */
 function parseRetryOptions(raw) {
     const maxRetries = Math.min(MAX_RETRIES, Math.max(0, Math.floor(Number(raw?.maxRetries) || 0)));
+    const noncePrefix = typeof raw?.noncePrefix === 'string' && /^[0-9A-Za-z]{12,32}$/.test(raw.noncePrefix)
+        ? raw.noncePrefix
+        : '';
     return {
         enabled: !!raw?.enabled && maxRetries > 0,
         maxRetries,
         delayMs: Math.min(MAX_RETRY_DELAY_MS, Math.max(0, Number(raw?.delayMs) || 0)),
         retryOnError: !!raw?.retryOnError,
         reasoningCounts: !!raw?.reasoningCounts,
+        bustCache: !!raw?.bustCache,
+        noncePrefix,
+    };
+}
+
+function randomAlnum(length) {
+    let out = '';
+    for (let i = 0; i < length; i++) {
+        out += ALNUM[crypto.randomInt(0, ALNUM.length)];
+    }
+    return out;
+}
+
+/**
+ * Prepends a fresh random HTML comment to the first text block of a cloned payload,
+ * busting upstream prefix caches or sticky routing on retry when no {{retry_nonce}} was used.
+ * @param {any} payload Cloned request payload
+ * @returns {boolean} Whether a text field was updated
+ */
+function injectRetryComment(payload) {
+    if (!payload || typeof payload !== 'object') return false;
+    const prefix = `<!-- ${randomAlnum(16)} -->\n`;
+
+    if (Array.isArray(payload.messages)) {
+        for (const msg of payload.messages) {
+            if (!msg || typeof msg !== 'object' || msg.role === 'tool') continue;
+            if (typeof msg.content === 'string') {
+                msg.content = prefix + msg.content;
+                return true;
+            }
+            if (Array.isArray(msg.content)) {
+                const textPart = msg.content.find(p => p && p.type === 'text' && typeof p.text === 'string');
+                if (textPart) {
+                    textPart.text = prefix + textPart.text;
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    for (const key of ['messages', 'prompt', 'input']) {
+        if (typeof payload[key] === 'string') {
+            payload[key] = prefix + payload[key];
+            return true;
+        }
+    }
+    return false;
+}
+
+/**
+ * Builds the serialized request body for each 1-based attempt:
+ * - If the payload contains `{{retry_nonce}}` tokens, every occurrence is replaced in-place with a fresh
+ *   random alphanumeric string on every attempt (including attempt 1), and no extra prefix is injected.
+ * - Otherwise, attempt 1 sends the original payload verbatim, and retries (attempt > 1) prepend a random
+ *   HTML comment when `retry.bustCache` is enabled.
+ * @param {object} payload Parsed request payload
+ * @param {RetryOptions} retry
+ * @returns {(attempt: number) => Buffer}
+ */
+function createBodyBuilder(payload, retry) {
+    const rawJson = JSON.stringify(payload);
+    if (retry.noncePrefix && rawJson.includes(retry.noncePrefix)) {
+        const pattern = new RegExp(`${retry.noncePrefix}[0-9A-Za-z]{${NONCE_SUFFIX_LEN}}`, 'g');
+        if (pattern.test(rawJson)) {
+            pattern.lastIndex = 0;
+            return () => Buffer.from(rawJson.replace(pattern, () => randomAlnum(NONCE_TOTAL_LEN)));
+        }
+    }
+    const baseBody = Buffer.from(rawJson);
+    if (!retry.enabled || !retry.bustCache) {
+        return () => baseBody;
+    }
+    return (attempt) => {
+        if (attempt <= 1) return baseBody;
+        const clone = structuredClone(payload);
+        return injectRetryComment(clone) ? Buffer.from(JSON.stringify(clone)) : baseBody;
     };
 }
 
@@ -194,10 +279,10 @@ function parseRetryOptions(raw) {
  * Starts the loopback request(s) to SillyTavern's own endpoint.
  * @param {Job} job
  * @param {import('express').Request} req Original request (for auth headers and local address)
- * @param {Buffer} body Request body to send
+ * @param {(attempt: number) => Buffer} buildBody Produces the request body for a given 1-based attempt
  * @param {RetryOptions} retry Retry options
  */
-function runJob(job, req, body, retry) {
+function runJob(job, req, buildBody, retry) {
     const socket = /** @type {import('node:tls').TLSSocket} */ (req.socket);
     const isHttps = !!socket.encrypted;
     const transport = isHttps ? https : http;
@@ -210,13 +295,12 @@ function runJob(job, req, body, retry) {
         ? [localAddress.replace('::ffff:', '')]
         : [family === 6 ? '::1' : '127.0.0.1', localAddress.replace('::ffff:', '')];
 
-    const headers = {
+    const baseHeaders = {
         'content-type': 'application/json',
-        'content-length': body.length,
         'accept-encoding': 'identity',
     };
     for (const name of ['cookie', 'x-csrf-token', 'authorization', 'host', 'user-agent']) {
-        if (req.headers[name]) headers[name] = req.headers[name];
+        if (req.headers[name]) baseHeaders[name] = req.headers[name];
     }
 
     const timeout = setTimeout(() => job.abort('job timed out'), MAX_JOB_MS);
@@ -264,16 +348,16 @@ function runJob(job, req, body, retry) {
         if (job.cancelled || job.done) return;
         job.retryTimer = null;
         job.attempt++;
-        connect(0);
+        connect(0, buildBody(job.attempt));
     };
 
-    const connect = (hostIndex) => {
+    const connect = (hostIndex, body) => {
         const request = transport.request({
             host: hosts[hostIndex],
             port,
             method: 'POST',
             path: job.target,
-            headers,
+            headers: { ...baseHeaders, 'content-length': body.length },
             agent: false,
             rejectUnauthorized: false,
         });
@@ -360,7 +444,7 @@ function runJob(job, req, body, retry) {
         request.on('error', (err) => {
             if (!connected && !job.cancelled && hostIndex + 1 < hosts.length) {
                 settled = true;
-                return connect(hostIndex + 1);
+                return connect(hostIndex + 1, body);
             }
             settle(() => {
                 const deliver = () => deliverError(502, 'application/json', [], err.message);
@@ -393,7 +477,8 @@ function startJob(req, res) {
         stream: !!payload.stream,
     });
     jobs.set(job.id, job);
-    runJob(job, req, Buffer.from(JSON.stringify(payload)), parseRetryOptions(options?.retry));
+    const retry = parseRetryOptions(options?.retry);
+    runJob(job, req, createBodyBuilder(payload, retry), retry);
     return res.json({ id: job.id });
 }
 

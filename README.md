@@ -129,10 +129,14 @@ https://github.com/Sakura-Byte/SillyTavern-ResumableGen
 | 重试间隔（秒） | 1 | 每次重试前等待的时间 |
 | 只有思考、没有正文也算空回复 | 开 | 关闭后思考内容会实时显示，但"思考完后正文被拦截"就无法重试 |
 | 上游报错时也重试 | 关 | HTTP 错误、连接失败时也重试 |
+| 重试时打散请求前缀 | 开 | 从第 2 次尝试起在提示词开头附加随机注释，避免命中同一前缀缓存或路由节点；若已使用 `{{retry_nonce}}` 宏则改为原地刷新 |
 
 工作方式：
 
 - 判断和重试都在服务器上进行，手机切到后台时也照常重试。
+- 酒馆自带的 `{{random}}` / `{{roll}}` 在浏览器发起请求前就已经算死，服务器重试时原本无法重掷。为此提供两种通用机制：
+  - **精确控制（`{{retry_nonce}}` 宏）**：可在任意预设、世界书或作者注释中写 `{{retry_nonce}}`（例如 `<!-- {{retry_nonce}} -->`，支持多处独立出现）。每次发包及每次重试时，服务器都会将它原地替换为一串全新的 20 位随机字母数字，不会额外往提示词开头塞注释。
+  - **零配置兜底（重试时打散请求前缀）**：对于没写 `{{retry_nonce}}` 的任意预设，第 1 次请求完全原样发送（不影响正常请求的 Prompt Caching）；只有进入第 2 次及之后的重试时，服务器才会在提示词开头自动附加一行随机 HTML 注释。若使用强依赖缓存断点的渠道且不希望重试时打散前缀，关闭此开关即可。
 - 开启后，服务器会先扣住回复，直到出现真正的正文才开始发给页面。这对"假流式"接口（先发一串空的心跳块，最后一次性给出全部内容）同样有效。
 - 重试过程中，消息左侧的 token 数下面会实时显示"自动重试 1/3"。生成完后保留在消息上，刷新页面、切换滑动后仍然可见。如果重试次数用完仍为空，会以警告色显示，并弹出提示。
 - 重试会重新发送完整请求，可能产生额外的 API 费用。
@@ -177,7 +181,7 @@ Keeps SillyTavern generation requests running on the server so the browser can r
 - Closing or reloading the page does not stop the generation (so you can switch devices); only the Stop button cancels it. An option to stop on close is available in the extension settings.
 - Pressing Stop also cancels the request on the server.
 - Time spent suspended in the background doesn't count toward the message's generation timer.
-- Optional: retry empty replies (e.g. blocked by a content filter) on the server, with progress shown under the message's token counter. Enable it under Extensions → Resumable Generation.
+- Optional: retry empty replies (e.g. blocked by a content filter) on the server, with progress shown under the message's token counter. Retries can bust upstream prefix caches automatically on attempt 2+, or refresh `{{retry_nonce}}` macros in-place on every attempt. Enable it under Extensions → Resumable Generation.
 
 The project has **two parts in one repository, and both are required**:
 

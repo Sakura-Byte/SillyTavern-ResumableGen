@@ -23,6 +23,32 @@ const TARGETS = {
 };
 const PAGE_ID = crypto.randomUUID?.() ?? String(Math.random()).slice(2);
 const MAX_RETRY_MS = 10 * 60 * 1000;
+const ALNUM = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz';
+const NONCE_PREFIX_LEN = 12;
+const NONCE_SUFFIX_LEN = 8;
+const NONCE_TOTAL_LEN = NONCE_PREFIX_LEN + NONCE_SUFFIX_LEN;
+
+function randomAlnum(length) {
+    let out = '';
+    if (crypto.getRandomValues) {
+        const buf = new Uint8Array(length * 2);
+        while (out.length < length) {
+            crypto.getRandomValues(buf);
+            for (let i = 0; i < buf.length && out.length < length; i++) {
+                // 248 = 62 * 4: reject 248..255 to avoid modulo bias.
+                if (buf[i] < 248) out += ALNUM[buf[i] % 62];
+            }
+        }
+        return out;
+    }
+    for (let i = 0; i < length; i++) {
+        out += ALNUM[Math.floor(Math.random() * 62)];
+    }
+    return out;
+}
+
+const NONCE_PREFIX = randomAlnum(NONCE_PREFIX_LEN);
+const NONCE_PATTERN = new RegExp(`${NONCE_PREFIX}[0-9A-Za-z]{${NONCE_SUFFIX_LEN}}`, 'g');
 
 const originalFetch = window.fetch.bind(window);
 let pluginAvailable = true;
@@ -38,6 +64,7 @@ const DEFAULT_SETTINGS = Object.freeze({
         delaySeconds: 1,
         reasoningOnlyIsEmpty: true,
         retryOnError: false,
+        bustCache: true,
     },
 });
 
@@ -81,7 +108,15 @@ function getRetryOptions() {
         delayMs: Math.round(retry.delaySeconds * 1000),
         retryOnError: retry.retryOnError,
         reasoningCounts: !retry.reasoningOnlyIsEmpty,
+        bustCache: retry.bustCache,
+        noncePrefix: NONCE_PREFIX,
     };
+}
+
+/** Replaces page-tagged {{retry_nonce}} tokens when falling back to direct (non-plugin) requests. */
+function stripClientNoncePrefix(init) {
+    if (typeof init?.body !== 'string' || !init.body.includes(NONCE_PREFIX)) return init;
+    return { ...init, body: init.body.replace(NONCE_PATTERN, () => randomAlnum(NONCE_TOTAL_LEN)) };
 }
 
 /**
@@ -207,7 +242,7 @@ async function resumableFetch(input, init, target) {
         // Plugin is not installed / server plugins are disabled.
         pluginAvailable = false;
         console.warn('[resumable-gen] Server plugin not available, falling back to direct requests');
-        return originalFetch(input, init);
+        return originalFetch(input, stripClientNoncePrefix(init));
     }
     if (!startResponse.ok) {
         return startResponse;
@@ -330,11 +365,12 @@ async function resumableFetch(input, init, target) {
 window.fetch = async function (input, init) {
     let target = null;
     try {
-        target = pluginAvailable ? getTargetPath(input, init) : null;
+        target = getTargetPath(input, init);
     } catch {
         target = null;
     }
-    return target ? resumableFetch(input, init, target) : originalFetch(input, init);
+    if (!target) return originalFetch(input, init);
+    return pluginAvailable ? resumableFetch(input, init, target) : originalFetch(input, stripClientNoncePrefix(init));
 };
 
 // ---------------------------------------------------------------------------
@@ -1054,6 +1090,11 @@ function initSettingsUi() {
                         <input type="checkbox" id="resumable_gen_retry_error">
                         <span>上游报错（HTTP 错误、连接失败）时也重试</span>
                     </label>
+                    <label class="checkbox_label" for="resumable_gen_retry_bust_cache">
+                        <input type="checkbox" id="resumable_gen_retry_bust_cache">
+                        <span>重试时打散请求前缀（防缓存 / 防同路由）</span>
+                    </label>
+                    <small class="resumable-gen-hint">第 1 次请求原样发送；从第 2 次尝试起在提示词开头附加随机注释，避免命中同一前缀缓存或拥塞节点。若提示词中已使用 <code>{{retry_nonce}}</code> 宏，则改为每次原地刷新该宏，不再额外附加前缀。</small>
                 </div>
             </div>
         </div>`;
@@ -1081,10 +1122,29 @@ function initSettingsUi() {
     bindNumber('resumable_gen_retry_delay', 'retry', 'delaySeconds', 0, 60);
     bindCheckbox('resumable_gen_retry_reasoning', 'retry', 'reasoningOnlyIsEmpty');
     bindCheckbox('resumable_gen_retry_error', 'retry', 'retryOnError');
+    bindCheckbox('resumable_gen_retry_bust_cache', 'retry', 'bustCache');
+}
+
+function registerMacros() {
+    const context = SillyTavern.getContext();
+    const description = 'Random alphanumeric token refreshed on every Resumable Generation attempt and retry.';
+    const createNonce = () => `${NONCE_PREFIX}${randomAlnum(NONCE_SUFFIX_LEN)}`;
+    if (!context.powerUserSettings?.experimental_macro_engine) {
+        context.registerMacro?.('retry_nonce', createNonce, description);
+    }
+    if (context.macros?.register && !context.macros.registry?.hasMacro?.('retry_nonce')) {
+        context.macros.register('retry_nonce', {
+            category: context.macros.category?.RANDOM ?? 'random',
+            description,
+            returns: '20-character random alphanumeric string.',
+            handler: createNonce,
+        });
+    }
 }
 
 (function initResumableGeneration() {
     const { eventSource, eventTypes } = SillyTavern.getContext();
+    registerMacros();
     eventSource.on(eventTypes.MESSAGE_RECEIVED, async (messageId) => {
         try {
             await onMessageReceived(Number(messageId));
